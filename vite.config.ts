@@ -24,17 +24,30 @@ export default defineConfig({
     tailwindcss(),
     VitePWA({
       registerType: 'prompt',
-      includeAssets: ['tuner-worklet.js'],
+      includeAssets: ['tuner-worklet.js', 'pwa-192x192.svg', 'pwa-512x512.svg'],
       manifest: {
-        name: 'Tuner NG - Guitar, Vocal & Drum Tuner',
+        name: 'Tuner NG',
         short_name: 'Tuner NG',
-        description: 'ギター・ボーカル単音チューナー＆将来の拡張向け Web Audio チューナー',
+        description: 'Guitar, 5-String Bass & Vocal Tuner with Difference Mode (Web Audio API)',
         theme_color: '#020617',
         background_color: '#020617',
         display: 'standalone',
         start_url: './',
         scope: './',
-        icons: [],
+        icons: [
+          {
+            src: 'pwa-192x192.svg',
+            sizes: '192x192',
+            type: 'image/svg+xml',
+            purpose: 'any maskable',
+          },
+          {
+            src: 'pwa-512x512.svg',
+            sizes: '512x512',
+            type: 'image/svg+xml',
+            purpose: 'any maskable',
+          },
+        ],
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg,wasm}'],

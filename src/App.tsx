@@ -5,10 +5,13 @@ import {
   AlertTriangle,
   Cpu,
   FileAudio,
+  Globe,
+  HelpCircle,
   Lock,
   Mic,
   Play,
   RotateCcw,
+  RotateCw,
   Square,
   Unlock,
   Volume2,
@@ -31,9 +34,26 @@ import {
   type HistoryPoint,
 } from './audio/noteMath';
 import { CentsMeter } from './components/CentsMeter';
+import { HelpModal } from './components/HelpModal';
 import { PitchHistory } from './components/PitchHistory';
+import { ReloadPrompt } from './components/ReloadPrompt';
+import {
+  getInitialLanguage,
+  saveLanguage,
+  translations,
+  type Language,
+} from './i18n';
 
 type InstrumentMode = 'guitar' | 'bass' | 'vocal';
+
+type StatusState =
+  | { kind: 'idle' }
+  | { kind: 'stopped' }
+  | { kind: 'micRunning'; backend: EngineBackend }
+  | { kind: 'fileRunning'; fileName: string }
+  | { kind: 'filePrompt' }
+  | { kind: 'fileLoaded'; fileName: string }
+  | { kind: 'error'; message: string };
 
 interface ReferencePitch {
   freq: number;
@@ -73,6 +93,11 @@ const INITIAL_READOUT: ReadoutState = {
 };
 
 export function App() {
+  const [lang, setLang] = useState<Language>(getInitialLanguage);
+  const t = translations[lang];
+
+  const [isHelpOpen, setIsHelpOpen] = useState(false);
+
   const [running, setRunning] = useState(false);
   const [mode, setMode] = useState<InstrumentMode>('guitar');
   const [sourceType, setSourceType] = useState<InputSourceType>('mic');
@@ -87,10 +112,7 @@ export function App() {
   const [monitorEnabled, setMonitorEnabled] = useState(true);
   const [fileName, setFileName] = useState<string>('');
   const [fileUrl, setFileUrl] = useState<string>('');
-  const [status, setStatus] = useState<{ text: string; error: boolean }>({
-    text: '「計測開始」を押すとオーディオ処理を開始します。',
-    error: false,
-  });
+  const [status, setStatus] = useState<StatusState>({ kind: 'idle' });
 
   // Difference Mode (Reference Hold)
   const [lockedRef, setLockedRef] = useState<ReferencePitch | null>(null);
@@ -116,6 +138,11 @@ export function App() {
     lastValid: null as { freq: number; noteLabel: string; time: number } | null,
     history: [] as HistoryPoint[],
   });
+
+  const handleLanguageChange = (newLang: Language) => {
+    setLang(newLang);
+    saveLanguage(newLang);
+  };
 
   useEffect(() => {
     const engine = new TunerAudioEngine();
@@ -158,7 +185,6 @@ export function App() {
         const smoothFreq = midiToFreq(dsp.smoothedMidi, cfg.a4);
         const noteLabel = midiToNoteLabel(nearestMidi);
 
-        // Save last valid pitch for 3s so user can lock reference right after playing/singing
         dsp.lastValid = { freq: smoothFreq, noteLabel, time: now };
         setRecentCandidate({ freq: smoothFreq, noteLabel });
 
@@ -246,7 +272,6 @@ export function App() {
     };
   }, []);
 
-  // Sync mode parameters (Guitar 50-1400Hz / 5-string Bass 27-700Hz / Vocal 65-1400Hz)
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine) return;
@@ -295,7 +320,6 @@ export function App() {
     setHistory([]);
   }, []);
 
-  // Keyboard shortcuts: R = Lock/Update Reference, Esc = Clear Reference
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -310,22 +334,25 @@ export function App() {
       if (e.key === 'r' || e.key === 'R') {
         lockReferenceNow();
       } else if (e.key === 'Escape') {
-        clearReference();
+        if (isHelpOpen) setIsHelpOpen(false);
+        else clearReference();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [lockReferenceNow, clearReference]);
+  }, [lockReferenceNow, clearReference, isHelpOpen]);
 
   const startEngine = async (
     overrideSource?: InputSourceType,
-    overrideBackend?: EngineBackend
+    overrideBackend?: EngineBackend,
+    overrideFileName?: string
   ) => {
     const engine = engineRef.current;
     if (!engine) return;
 
     const src = overrideSource ?? sourceType;
     const bkd = overrideBackend ?? backend;
+    const fName = overrideFileName ?? fileName;
 
     try {
       dspRef.current.lastTime = performance.now();
@@ -342,19 +369,18 @@ export function App() {
       setRunning(true);
       setActiveBackend(res.activeBackend);
       setSampleRate(res.sampleRate);
-      setStatus({
-        text:
-          src === 'mic'
-            ? `マイク計測中 (${res.activeBackend === 'worklet' ? 'AudioWorklet' : 'AnalyserNode'})`
-            : fileName
-              ? `ファイル解析中: ${fileName}`
-              : 'オーディオファイルを選択し、下のプレーヤーで再生してください。',
-        error: false,
-      });
+
+      if (src === 'mic') {
+        setStatus({ kind: 'micRunning', backend: res.activeBackend });
+      } else if (fName) {
+        setStatus({ kind: 'fileRunning', fileName: fName });
+      } else {
+        setStatus({ kind: 'filePrompt' });
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setRunning(false);
-      setStatus({ text: `エラー: ${msg}`, error: true });
+      setStatus({ kind: 'error', message: msg });
     }
   };
 
@@ -362,7 +388,7 @@ export function App() {
     engineRef.current?.stop();
     setRunning(false);
     setReadout(INITIAL_READOUT);
-    setStatus({ text: '停止中', error: false });
+    setStatus({ kind: 'stopped' });
   };
 
   const handleModeChange = (nextMode: InstrumentMode) => {
@@ -397,15 +423,41 @@ export function App() {
     setFileUrl(nextUrl);
     setFileName(file.name);
     if (!running) {
-      await startEngine('file', backend);
+      await startEngine('file', backend, file.name);
     } else {
-      setStatus({ text: `ファイル読込: ${file.name}（再生で解析）`, error: false });
+      setStatus({ kind: 'fileLoaded', fileName: file.name });
     }
   };
 
   const resetClip = () => {
     dspRef.current.clipHoldUntil = 0;
     setReadout((prev) => ({ ...prev, clipped: false }));
+  };
+
+  const renderStatusText = () => {
+    switch (status.kind) {
+      case 'idle':
+        return t.statusIdle;
+      case 'stopped':
+        return t.statusStopped;
+      case 'micRunning':
+        return `${t.statusMicRunning} (${status.backend === 'worklet' ? 'AudioWorklet' : 'AnalyserNode'})`;
+      case 'fileRunning':
+        return `${t.statusFileRunning}: ${status.fileName}`;
+      case 'filePrompt':
+        return t.statusFilePrompt;
+      case 'fileLoaded':
+        return `${t.statusFileLoaded}: ${status.fileName}`;
+      case 'error': {
+        const msg =
+          status.message === 'ERR_NO_MIC'
+            ? t.errNoMic
+            : status.message === 'ERR_NO_AUDIO_ELEM'
+              ? t.errNoAudioElem
+              : status.message;
+        return `${t.statusErrorPrefix}: ${msg}`;
+      }
+    }
   };
 
   const rmsPct = Math.max(0, Math.min(100, ((readout.rmsDb + 70) / 70) * 100));
@@ -427,98 +479,148 @@ export function App() {
     <div className="min-h-screen bg-slate-950 text-slate-100 px-4 py-5">
       <div className="max-w-4xl mx-auto space-y-4">
         {/* Header */}
-        <header className="flex flex-wrap items-center justify-between gap-3 bg-slate-900 border border-slate-800 rounded-2xl p-4">
-          <div>
-            <div className="flex items-center gap-2">
-              <Activity className="w-5 h-5 text-sky-400" />
-              <h1 className="text-lg font-bold tracking-tight">Tuner NG</h1>
-              <span className="text-xs px-2 py-0.5 rounded-full bg-slate-800 text-sky-300 border border-slate-700 font-medium">
-                {activeBackend === 'worklet' ? 'AudioWorklet' : 'AnalyserNode'}
-              </span>
+        <header className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3">
+          {/* Top Row: Title + [? ヘルプ] [↻ 手動リロード] [🌐 日本語 / EN] */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-2">
+                <Activity className="w-5 h-5 text-indigo-400" />
+                <h1 className="text-lg font-bold tracking-tight">Tuner NG</h1>
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 text-indigo-300 border border-slate-700 font-medium">
+                  {activeBackend === 'worklet' ? 'AudioWorklet' : 'AnalyserNode'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400 mt-0.5">{t.appSubtitle}</p>
             </div>
-            <p className="text-xs text-slate-400 mt-0.5">
-              40–1400 Hz（5弦ベース 27 Hz〜）/ 基準差分モード（オクターブ調整・先生＆生徒ピッチ合わせ）
-            </p>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setIsHelpOpen(true)}
+                title={t.helpTitle}
+                className="p-1 text-slate-400 hover:text-indigo-300 bg-slate-950 border border-slate-800 rounded-lg hover:bg-slate-800 transition active:scale-95 cursor-pointer"
+              >
+                <HelpCircle className="w-4 h-4 text-indigo-400" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                title={t.reloadTitle}
+                className="p-1.5 text-slate-400 hover:text-indigo-300 bg-slate-950 border border-slate-800 rounded-lg hover:bg-slate-800 transition active:scale-95 cursor-pointer"
+              >
+                <RotateCw className="w-3.5 h-3.5" />
+              </button>
+
+              <div className="flex items-center bg-slate-950 border border-slate-800 rounded-lg p-0.5 text-[11px]">
+                <Globe className="w-3 h-3 text-slate-400 ml-1 mr-0.5" />
+                <button
+                  type="button"
+                  onClick={() => handleLanguageChange('ja')}
+                  className={`px-1.5 py-0.5 rounded transition cursor-pointer ${
+                    lang === 'ja'
+                      ? 'bg-indigo-600 text-white shadow'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  日本語
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleLanguageChange('en')}
+                  className={`px-1.5 py-0.5 rounded transition cursor-pointer ${
+                    lang === 'en'
+                      ? 'bg-indigo-600 text-white shadow'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  EN
+                </button>
+              </div>
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex bg-slate-950 border border-slate-800 rounded-lg p-0.5">
-              <button
-                type="button"
-                onClick={() => handleModeChange('guitar')}
-                className={`px-3 py-1.5 text-xs rounded-md transition cursor-pointer ${
-                  mode === 'guitar'
-                    ? 'bg-slate-800 text-white font-semibold'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                ギター
-              </button>
-              <button
-                type="button"
-                onClick={() => handleModeChange('bass')}
-                className={`px-3 py-1.5 text-xs rounded-md transition cursor-pointer ${
-                  mode === 'bass'
-                    ? 'bg-slate-800 text-white font-semibold'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                5弦ベース
-              </button>
-              <button
-                type="button"
-                onClick={() => handleModeChange('vocal')}
-                className={`px-3 py-1.5 text-xs rounded-md transition cursor-pointer ${
-                  mode === 'vocal'
-                    ? 'bg-slate-800 text-white font-semibold'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                ボーカル
-              </button>
-            </div>
+          {/* Controls Row: Mode + Input Source + Start/Stop */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex bg-slate-950 border border-slate-800 rounded-lg p-0.5">
+                <button
+                  type="button"
+                  onClick={() => handleModeChange('guitar')}
+                  className={`px-3 py-1.5 text-xs rounded-md transition cursor-pointer ${
+                    mode === 'guitar'
+                      ? 'bg-indigo-600 text-white font-semibold shadow'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {t.modeGuitar}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleModeChange('bass')}
+                  className={`px-3 py-1.5 text-xs rounded-md transition cursor-pointer ${
+                    mode === 'bass'
+                      ? 'bg-indigo-600 text-white font-semibold shadow'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {t.modeBass}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleModeChange('vocal')}
+                  className={`px-3 py-1.5 text-xs rounded-md transition cursor-pointer ${
+                    mode === 'vocal'
+                      ? 'bg-indigo-600 text-white font-semibold shadow'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {t.modeVocal}
+                </button>
+              </div>
 
-            <div className="inline-flex bg-slate-950 border border-slate-800 rounded-lg p-0.5">
-              <button
-                type="button"
-                onClick={() => handleSourceChange('mic')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-md transition cursor-pointer ${
-                  sourceType === 'mic'
-                    ? 'bg-slate-800 text-white font-semibold'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Mic className="w-3.5 h-3.5" /> マイク
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSourceChange('file')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-md transition cursor-pointer ${
-                  sourceType === 'file'
-                    ? 'bg-slate-800 text-white font-semibold'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <FileAudio className="w-3.5 h-3.5" /> ファイル
-              </button>
+              <div className="inline-flex bg-slate-950 border border-slate-800 rounded-lg p-0.5">
+                <button
+                  type="button"
+                  onClick={() => handleSourceChange('mic')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-md transition cursor-pointer ${
+                    sourceType === 'mic'
+                      ? 'bg-slate-800 text-white font-semibold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Mic className="w-3.5 h-3.5" /> {t.sourceMic}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSourceChange('file')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-md transition cursor-pointer ${
+                    sourceType === 'file'
+                      ? 'bg-slate-800 text-white font-semibold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <FileAudio className="w-3.5 h-3.5" /> {t.sourceFile}
+                </button>
+              </div>
             </div>
 
             <button
               type="button"
               onClick={() => (running ? stopEngine() : startEngine())}
-              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-bold transition cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-bold transition active:scale-95 cursor-pointer shadow ${
                 running
                   ? 'bg-rose-600 hover:bg-rose-500 text-white'
-                  : 'bg-sky-400 hover:bg-sky-300 text-slate-950'
+                  : 'bg-indigo-600 hover:bg-indigo-500 text-white'
               }`}
             >
               {running ? (
                 <>
-                  <Square className="w-4 h-4 fill-current" /> 停止
+                  <Square className="w-4 h-4 fill-current" /> {t.btnStop}
                 </>
               ) : (
                 <>
-                  <Play className="w-4 h-4 fill-current" /> 計測開始
+                  <Play className="w-4 h-4 fill-current" /> {t.btnStart}
                 </>
               )}
             </button>
@@ -539,21 +641,19 @@ export function App() {
               {lockedRef ? (
                 <>
                   <Lock className="w-4 h-4 text-indigo-400" />
-                  <span className="font-semibold text-indigo-300">基準差分モード:</span>
+                  <span className="font-semibold text-indigo-300">{t.diffModeActive}</span>
                   <span className="font-bold tabular-nums">
                     {lockedRef.noteLabel} ({lockedRef.freq.toFixed(1)} Hz)
                   </span>
-                  <span className="text-indigo-300/80">を 0 ct として比較中</span>
+                  <span className="text-indigo-300/80">{t.diffZeroNote}</span>
                 </>
               ) : (
                 <>
                   <Unlock className="w-4 h-4 text-slate-500" />
-                  <span className="text-slate-400">
-                    基準比較（12Fオクターブ調整 / 先生の「あー」合わせ）:
-                  </span>
+                  <span className="text-slate-400">{t.diffPrompt}</span>
                   {recentCandidate && (
-                    <span className="text-sky-300 font-semibold tabular-nums">
-                      捕捉可: {recentCandidate.noteLabel} ({recentCandidate.freq.toFixed(1)} Hz)
+                    <span className="text-indigo-300 font-semibold tabular-nums">
+                      {t.diffCapturable} {recentCandidate.noteLabel} ({recentCandidate.freq.toFixed(1)} Hz)
                     </span>
                   )}
                 </>
@@ -566,33 +666,33 @@ export function App() {
                   type="checkbox"
                   checked={ignoreOctave}
                   onChange={(e) => setIgnoreOctave(e.target.checked)}
-                  className="accent-indigo-400"
+                  className="accent-indigo-500"
                 />
-                <span>オクターブ不問</span>
+                <span>{t.ignoreOctave}</span>
               </label>
 
               <button
                 type="button"
                 disabled={!recentCandidate}
                 onClick={lockReferenceNow}
-                title="ショートカット: R キー"
+                title={t.lockShortcutTitle}
                 className={`px-2.5 py-1 rounded-md font-semibold border transition ${
                   recentCandidate
                     ? 'bg-indigo-600 hover:bg-indigo-500 border-indigo-400 text-white cursor-pointer'
                     : 'bg-slate-800 border-slate-700 text-slate-500 cursor-not-allowed'
                 }`}
               >
-                {lockedRef ? '基準を更新 (R)' : '現在値を基準にロック (R)'}
+                {lockedRef ? t.btnUpdateRef : t.btnLockRef}
               </button>
 
               {lockedRef && (
                 <button
                   type="button"
                   onClick={clearReference}
-                  title="ショートカット: Esc キー"
+                  title={t.clearShortcutTitle}
                   className="px-2.5 py-1 rounded-md font-semibold bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 cursor-pointer"
                 >
-                  解除 (Esc)
+                  {t.btnClearRef}
                 </button>
               )}
             </div>
@@ -618,9 +718,9 @@ export function App() {
               </div>
 
               <div className="text-sm text-slate-400 tabular-nums">
-                検出: {readout.smoothFreq ? `${readout.smoothFreq.toFixed(1)} Hz` : '-- Hz'}
+                {t.detectedLabel} {readout.smoothFreq ? `${readout.smoothFreq.toFixed(1)} Hz` : '-- Hz'}
                 {' / '}
-                {lockedRef ? '基準ロック' : '基準'}:{' '}
+                {lockedRef ? t.refLockedLabel : t.refLabel}{' '}
                 {readout.targetFreq ? `${readout.targetFreq.toFixed(1)} Hz` : '-- Hz'}
                 {lockedRef && !ignoreOctave && readout.hzDiff !== null && (
                   <span className="ml-1.5 text-indigo-300">
@@ -630,12 +730,13 @@ export function App() {
               </div>
 
               <div className="text-xs text-slate-500 tabular-nums">
-                生ピッチ:{' '}
+                {t.rawPitchLabel}{' '}
                 {readout.rawCents === null
                   ? '-- ct'
                   : `${readout.rawCents >= 0 ? '+' : ''}${readout.rawCents.toFixed(1)} ct`}
                 {' / '}
-                信頼度: {readout.smoothCents !== null ? `${Math.round(readout.confidence * 100)}%` : '--'}
+                {t.confidenceLabel}{' '}
+                {readout.smoothCents !== null ? `${Math.round(readout.confidence * 100)}%` : '--'}
               </div>
             </div>
           </div>
@@ -660,7 +761,7 @@ export function App() {
                       isTuned
                         ? 'bg-emerald-950/60 border-emerald-500 text-emerald-300'
                         : isNearest
-                          ? 'bg-sky-950/60 border-sky-400 text-sky-200'
+                          ? 'bg-indigo-950/60 border-indigo-400 text-indigo-200'
                           : 'bg-slate-950 border-slate-800 text-slate-400'
                     }`}
                   >
@@ -679,9 +780,9 @@ export function App() {
                   type="checkbox"
                   checked={rectifyBoost}
                   onChange={(e) => setRectifyBoost(e.target.checked)}
-                  className="accent-sky-400"
+                  className="accent-indigo-500"
                 />
-                <span>倍音ブースト（半波整流：偶次倍音 2f0 を補強して低音を見やすくする）</span>
+                <span>{t.bassBoostLabel}</span>
               </label>
             </div>
           )}
@@ -694,20 +795,20 @@ export function App() {
                   type="file"
                   accept="audio/*"
                   onChange={handleFilePick}
-                  className="text-xs text-slate-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-slate-800 file:text-sky-300 hover:file:bg-slate-700 cursor-pointer"
+                  className="text-xs text-slate-300 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-slate-800 file:text-indigo-300 hover:file:bg-slate-700 cursor-pointer"
                 />
                 <button
                   type="button"
                   onClick={() => setMonitorEnabled((v) => !v)}
-                  className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 hover:border-sky-400 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 hover:border-indigo-400 cursor-pointer"
                 >
                   {monitorEnabled ? (
                     <>
-                      <Volume2 className="w-3.5 h-3.5 text-emerald-400" /> モニター ON
+                      <Volume2 className="w-3.5 h-3.5 text-emerald-400" /> {t.monitorOn}
                     </>
                   ) : (
                     <>
-                      <VolumeX className="w-3.5 h-3.5 text-slate-400" /> ミュート中
+                      <VolumeX className="w-3.5 h-3.5 text-slate-400" /> {t.monitorMuted}
                     </>
                   )}
                 </button>
@@ -723,10 +824,10 @@ export function App() {
 
           <div
             className={`text-xs text-center ${
-              status.error ? 'text-rose-400' : 'text-slate-400'
+              status.kind === 'error' ? 'text-rose-400' : 'text-slate-400'
             }`}
           >
-            {status.text}
+            {renderStatusText()}
           </div>
         </section>
 
@@ -735,7 +836,7 @@ export function App() {
           <section className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-4">
             <div className="space-y-2">
               <div className="flex justify-between text-sm">
-                <span className="text-slate-400">A4 基準ピッチ</span>
+                <span className="text-slate-400">{t.a4Label}</span>
                 <span className="font-bold tabular-nums">{a4.toFixed(1)} Hz</span>
               </div>
               <input
@@ -745,7 +846,7 @@ export function App() {
                 step={0.5}
                 value={a4}
                 onChange={(e) => setA4(Number(e.target.value))}
-                className="w-full accent-sky-400"
+                className="w-full accent-indigo-500"
               />
               <div className="flex flex-wrap gap-1.5">
                 {[432, 440, 442, 444].map((preset) => (
@@ -755,7 +856,7 @@ export function App() {
                     onClick={() => setA4(preset)}
                     className={`px-2.5 py-1 text-xs rounded-md border transition cursor-pointer ${
                       a4 === preset
-                        ? 'border-sky-400 text-sky-300 bg-sky-950/40'
+                        ? 'border-indigo-500 text-white bg-indigo-600 shadow'
                         : 'border-slate-700 bg-slate-800 text-slate-300 hover:border-slate-500'
                     }`}
                   >
@@ -767,9 +868,9 @@ export function App() {
 
             <div className="border-t border-slate-800 pt-3 space-y-2">
               <div className="flex justify-between text-sm">
-                <span className="text-slate-400">ビブラート抑制（表示スムージング）</span>
+                <span className="text-slate-400">{t.smoothLabel}</span>
                 <span className="font-bold tabular-nums">
-                  {smoothMs === 0 ? '0 ms (OFF)' : `${smoothMs} ms`}
+                  {smoothMs === 0 ? t.smoothOff : `${smoothMs} ms`}
                 </span>
               </div>
               <input
@@ -779,14 +880,14 @@ export function App() {
                 step={10}
                 value={smoothMs}
                 onChange={(e) => setSmoothMs(Number(e.target.value))}
-                className="w-full accent-sky-400"
+                className="w-full accent-indigo-500"
               />
               <div className="flex flex-wrap gap-1.5">
                 {[
-                  { label: 'OFF (生値)', ms: 0 },
-                  { label: '弱 (ギター)', ms: 70 },
-                  { label: '中 (ボーカル)', ms: 180 },
-                  { label: '強 (平均)', ms: 320 },
+                  { label: t.smoothPresetOff, ms: 0 },
+                  { label: t.smoothPresetWeak, ms: 70 },
+                  { label: t.smoothPresetMed, ms: 180 },
+                  { label: t.smoothPresetStrong, ms: 320 },
                 ].map((p) => (
                   <button
                     key={p.ms}
@@ -794,7 +895,7 @@ export function App() {
                     onClick={() => setSmoothMs(p.ms)}
                     className={`px-2.5 py-1 text-xs rounded-md border transition cursor-pointer ${
                       smoothMs === p.ms
-                        ? 'border-sky-400 text-sky-300 bg-sky-950/40'
+                        ? 'border-indigo-500 text-white bg-indigo-600 shadow'
                         : 'border-slate-700 bg-slate-800 text-slate-300 hover:border-slate-500'
                     }`}
                   >
@@ -808,7 +909,7 @@ export function App() {
           <section className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-4">
             <div className="space-y-2">
               <div className="flex items-center justify-between text-sm">
-                <span className="text-slate-400">入力レベル &amp; クリップ警告</span>
+                <span className="text-slate-400">{t.levelClipLabel}</span>
                 <div className="flex items-center gap-2">
                   <span className="font-bold tabular-nums text-xs">
                     {readout.rmsDb <= -95 ? '-∞ dBFS' : `${readout.rmsDb.toFixed(1)} dBFS`}
@@ -816,7 +917,7 @@ export function App() {
                   <button
                     type="button"
                     onClick={resetClip}
-                    title="クリックでリセット"
+                    title={t.clipResetTitle}
                     className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-extrabold border cursor-pointer ${
                       readout.clipped
                         ? 'bg-rose-600 text-white border-rose-300 animate-pulse'
@@ -828,7 +929,7 @@ export function App() {
                         <AlertTriangle className="w-3 h-3" /> CLIP!
                       </>
                     ) : (
-                      'OK'
+                      t.clipOk
                     )}
                   </button>
                 </div>
@@ -840,21 +941,21 @@ export function App() {
                   style={{ width: `${rmsPct}%` }}
                 />
                 <div
-                  className="absolute inset-y-0 w-0.5 bg-sky-400/80"
+                  className="absolute inset-y-0 w-0.5 bg-indigo-400/90"
                   style={{ left: `${gatePct}%` }}
-                  title="ノイズゲート閾値"
+                  title={t.gateMarkerTitle}
                 />
                 <div
                   className="absolute inset-y-0 w-0.5 bg-white"
                   style={{ left: `${peakPct}%` }}
-                  title="ピーク"
+                  title={t.peakMarkerTitle}
                 />
               </div>
             </div>
 
             <div className="space-y-2">
               <div className="flex justify-between text-sm">
-                <span className="text-slate-400">ノイズゲート閾値</span>
+                <span className="text-slate-400">{t.gateLabel}</span>
                 <span className="font-bold tabular-nums">{gateDb} dB</span>
               </div>
               <input
@@ -864,22 +965,22 @@ export function App() {
                 step={1}
                 value={gateDb}
                 onChange={(e) => setGateDb(Number(e.target.value))}
-                className="w-full accent-sky-400"
+                className="w-full accent-indigo-500"
               />
             </div>
 
             <div className="border-t border-slate-800 pt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="inline-flex items-center gap-1.5 text-slate-400">
                 <Cpu className="w-3.5 h-3.5" />
-                <span>処理エンジン:</span>
+                <span>{t.engineLabel}</span>
                 <div className="inline-flex bg-slate-950 border border-slate-800 rounded-md p-0.5">
                   <button
                     type="button"
                     onClick={() => handleBackendChange('worklet')}
                     className={`px-2 py-0.5 rounded transition cursor-pointer ${
                       backend === 'worklet'
-                        ? 'bg-slate-800 text-sky-300 font-semibold'
-                        : 'text-slate-400'
+                        ? 'bg-indigo-600 text-white font-semibold shadow'
+                        : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
                     AudioWorklet
@@ -889,8 +990,8 @@ export function App() {
                     onClick={() => handleBackendChange('analyser')}
                     className={`px-2 py-0.5 rounded transition cursor-pointer ${
                       backend === 'analyser'
-                        ? 'bg-slate-800 text-sky-300 font-semibold'
-                        : 'text-slate-400'
+                        ? 'bg-indigo-600 text-white font-semibold shadow'
+                        : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
                     AnalyserNode
@@ -898,7 +999,7 @@ export function App() {
                 </div>
               </div>
               <div className="text-slate-400 tabular-nums">
-                SR: <strong className="text-slate-200">{sampleRate ? `${sampleRate} Hz` : '--'}</strong>
+                {t.srLabel} <strong className="text-slate-200">{sampleRate ? `${sampleRate} Hz` : '--'}</strong>
               </div>
             </div>
           </section>
@@ -910,17 +1011,17 @@ export function App() {
             <span className="inline-flex items-center gap-1.5">
               <RotateCcw className="w-3.5 h-3.5 text-slate-500" />
               {lockedRef
-                ? `直近約6秒の基準比較推移（0 ct = ${lockedRef.noteLabel} ${lockedRef.freq.toFixed(1)} Hz）`
-                : '直近約6秒のピッチ推移（セント偏差）'}
+                ? `${t.historyTitleDiffPrefix} ${lockedRef.noteLabel} ${lockedRef.freq.toFixed(1)} Hz）`
+                : t.historyTitleNormal}
             </span>
             <div className="flex items-center gap-4">
               <span className="inline-flex items-center gap-1.5">
                 <span className="w-2.5 h-2.5 rounded-full bg-sky-400/70 inline-block" />
-                生ピッチ
+                {t.legendRaw}
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 inline-block" />
-                平滑化（ビブラート抑制）
+                {t.legendSmooth}
               </span>
             </div>
           </div>
@@ -931,6 +1032,9 @@ export function App() {
           Tuner NG • Build: {__BUILD_DATE__}
         </footer>
       </div>
+
+      <HelpModal isOpen={isHelpOpen} onClose={() => setIsHelpOpen(false)} lang={lang} />
+      <ReloadPrompt lang={lang} />
     </div>
   );
 }

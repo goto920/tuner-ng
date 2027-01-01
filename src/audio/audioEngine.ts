@@ -156,9 +156,7 @@ export class TunerAudioEngine {
 
     if (options.sourceType === 'mic') {
       if (!navigator.mediaDevices?.getUserMedia) {
-        throw new Error(
-          'この環境ではマイク入力 (getUserMedia) が利用できません。HTTPS または localhost で開くか「ファイル」モードをお使いください。'
-        );
+        throw new Error('ERR_NO_MIC');
       }
       this.micStream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -171,7 +169,7 @@ export class TunerAudioEngine {
       this.connectNode(this.micSource);
     } else {
       if (!options.audioElement) {
-        throw new Error('オーディオプレーヤーが見つかりません。');
+        throw new Error('ERR_NO_AUDIO_ELEM');
       }
       let elemSource = this.mediaElementSources.get(options.audioElement);
       if (!elemSource) {
