@@ -156,6 +156,13 @@ Designed from a multi-instrumentalist's perspective (guitar, 5-string bass, voca
 
 ---
 
+## 👏 Credits & Acknowledgments
+
+- **Author**: Kunio Goto ([@goto920](https://github.com/goto920))
+- **Pitch Detection Algorithm**: Based on the **YIN** fundamental frequency estimator by Alain de Cheveigné & Hideki Kawahara (*"YIN, a fundamental frequency estimator for speech and music"*, *J. Acoust. Soc. Am.*, 111(4), 1917–1930, 2002, [DOI: 10.1121/1.1458024](https://doi.org/10.1121/1.1458024))
+- **UI Icons & PWA Tooling**: [Lucide](https://lucide.dev/) (`lucide-react`) / [Vite PWA](https://vite-pwa-org.netlify.app/) (`vite-plugin-pwa`)
+- **Development Assistance**: Developed with the assistance of Google Gemini
+
 ## 📜 License
 
 MIT License
