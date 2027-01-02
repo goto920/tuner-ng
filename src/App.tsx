@@ -4,6 +4,7 @@ import {
   Activity,
   AlertTriangle,
   Cpu,
+  Disc,
   FileAudio,
   Globe,
   HelpCircle,
@@ -19,10 +20,17 @@ import {
 } from 'lucide-react';
 import {
   TunerAudioEngine,
+  type DrumCaptureEvent,
   type EngineBackend,
   type InputSourceType,
   type TunerFrame,
 } from './audio/audioEngine';
+import {
+  analyzeDrumHit,
+  DRUM_PRESETS,
+  type DrumAnalysisResult,
+  type DrumPresetId,
+} from './audio/drumAnalyzer';
 import {
   BASS_5_STRINGS,
   computePitchDifference,
@@ -34,6 +42,7 @@ import {
   type HistoryPoint,
 } from './audio/noteMath';
 import { CentsMeter } from './components/CentsMeter';
+import { DrumSpectrum } from './components/DrumSpectrum';
 import { HelpModal } from './components/HelpModal';
 import { PitchHistory } from './components/PitchHistory';
 import { ReloadPrompt } from './components/ReloadPrompt';
@@ -44,7 +53,7 @@ import {
   type Language,
 } from './i18n';
 
-type InstrumentMode = 'guitar' | 'bass' | 'vocal';
+type InstrumentMode = 'guitar' | 'bass' | 'vocal' | 'drum';
 
 type StatusState =
   | { kind: 'idle' }
@@ -97,6 +106,7 @@ export function App() {
   const t = translations[lang];
 
   const [isHelpOpen, setIsHelpOpen] = useState(false);
+  const [reloading, setReloading] = useState(false);
 
   const [running, setRunning] = useState(false);
   const [mode, setMode] = useState<InstrumentMode>('guitar');
@@ -114,6 +124,17 @@ export function App() {
   const [fileUrl, setFileUrl] = useState<string>('');
   const [status, setStatus] = useState<StatusState>({ kind: 'idle' });
 
+  // Drum Mode states (Default: Wide 25-1000Hz with Lowest Peak Priority)
+  const [drumPreset, setDrumPreset] = useState<DrumPresetId>('wide');
+  const [drumMinHz, setDrumMinHz] = useState(25);
+  const [drumMaxHz, setDrumMaxHz] = useState(1000);
+  const [lowFreqPriority, setLowFreqPriority] = useState(true);
+  const [drumTriggerDb, setDrumTriggerDb] = useState(-28);
+  const [attackSkipMs, setAttackSkipMs] = useState(18);
+  const [drumCapturing, setDrumCapturing] = useState(false);
+  const [drumAnalysis, setDrumAnalysis] = useState<DrumAnalysisResult | null>(null);
+  const lastDrumCaptureRef = useRef<DrumCaptureEvent | null>(null);
+
   // Difference Mode (Reference Hold)
   const [lockedRef, setLockedRef] = useState<ReferencePitch | null>(null);
   const [ignoreOctave, setIgnoreOctave] = useState(true);
@@ -126,8 +147,28 @@ export function App() {
   const audioElemRef = useRef<HTMLAudioElement | null>(null);
   const fileUrlRef = useRef<string>('');
 
-  const cfgRef = useRef({ a4, smoothMs, gateDb, mode, lockedRef, ignoreOctave });
-  cfgRef.current = { a4, smoothMs, gateDb, mode, lockedRef, ignoreOctave };
+  const cfgRef = useRef({
+    a4,
+    smoothMs,
+    gateDb,
+    mode,
+    lockedRef,
+    ignoreOctave,
+    drumMinHz,
+    drumMaxHz,
+    lowFreqPriority,
+  });
+  cfgRef.current = {
+    a4,
+    smoothMs,
+    gateDb,
+    mode,
+    lockedRef,
+    ignoreOctave,
+    drumMinHz,
+    drumMaxHz,
+    lowFreqPriority,
+  };
 
   const dspRef = useRef({
     lastTime: performance.now(),
@@ -135,7 +176,7 @@ export function App() {
     rawMidiWindow: [] as number[],
     holdUntil: 0,
     clipHoldUntil: 0,
-    lastValid: null as { freq: number; noteLabel: string; time: number } | null,
+    lastValid: null as { freq: number; noteLabel: string; time: number; persistent?: boolean } | null,
     history: [] as HistoryPoint[],
   });
 
@@ -143,6 +184,86 @@ export function App() {
     setLang(newLang);
     saveLanguage(newLang);
   };
+
+  const handleManualReload = async () => {
+    setReloading(true);
+    try {
+      if ('serviceWorker' in navigator) {
+        const reg = await navigator.serviceWorker.getRegistration();
+        if (reg) {
+          await reg.update();
+          if (reg.waiting) {
+            reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+            setTimeout(() => window.location.reload(), 300);
+            return;
+          }
+        }
+      }
+    } catch {
+      // ignore and fall back
+    }
+    window.location.reload();
+  };
+
+  const applyDrumResult = useCallback(
+    (
+      ev: DrumCaptureEvent,
+      minHz: number,
+      maxHz: number,
+      lowPri: boolean,
+      a4Hz: number,
+      refLock: ReferencePitch | null,
+      ignOct: boolean
+    ) => {
+      const res = analyzeDrumHit(ev.samples, ev.sampleRate, minHz, maxHz, lowPri);
+      setDrumAnalysis(res);
+      if (!res) return;
+
+      const now = performance.now();
+      const midiFloat = freqToMidiFloat(res.peakFreq, a4Hz);
+      const nearestMidi = Math.round(midiFloat);
+      const noteLabel = midiToNoteLabel(nearestMidi);
+
+      dspRef.current.lastValid = {
+        freq: res.peakFreq,
+        noteLabel,
+        time: now,
+        persistent: true,
+      };
+      setRecentCandidate({ freq: res.peakFreq, noteLabel });
+
+      let displayCents: number;
+      let targetFreq: number;
+      let octaveOffset = 0;
+      let hzDiff: number | null = null;
+
+      if (refLock) {
+        const diff = computePitchDifference(res.peakFreq, refLock.freq, ignOct);
+        displayCents = diff.cents;
+        targetFreq = refLock.freq;
+        octaveOffset = diff.octaveOffset;
+        hzDiff = diff.hzDiff;
+      } else {
+        displayCents = (midiFloat - nearestMidi) * 100;
+        targetFreq = midiToFreq(nearestMidi, a4Hz);
+      }
+
+      setReadout((prev) => ({
+        ...prev,
+        noteLabel,
+        nearestMidi,
+        smoothCents: displayCents,
+        rawCents: displayCents,
+        smoothFreq: res.peakFreq,
+        targetFreq,
+        octaveOffset,
+        hzDiff,
+        confidence: res.score / 100,
+        nowMs: now,
+      }));
+    },
+    []
+  );
 
   useEffect(() => {
     const engine = new TunerAudioEngine();
@@ -159,6 +280,17 @@ export function App() {
         dsp.clipHoldUntil = now + 1500;
       }
       const isClipped = now < dsp.clipHoldUntil;
+
+      if (cfg.mode === 'drum') {
+        setReadout((prev) => ({
+          ...prev,
+          rmsDb: frame.rmsDb,
+          peakDb: frame.peakDb,
+          clipped: isClipped,
+          nowMs: now,
+        }));
+        return;
+      }
 
       if (frame.freq !== null) {
         const rawMidi = freqToMidiFloat(frame.freq, cfg.a4);
@@ -185,7 +317,7 @@ export function App() {
         const smoothFreq = midiToFreq(dsp.smoothedMidi, cfg.a4);
         const noteLabel = midiToNoteLabel(nearestMidi);
 
-        dsp.lastValid = { freq: smoothFreq, noteLabel, time: now };
+        dsp.lastValid = { freq: smoothFreq, noteLabel, time: now, persistent: false };
         setRecentCandidate({ freq: smoothFreq, noteLabel });
 
         let displaySmoothCents: number;
@@ -244,7 +376,7 @@ export function App() {
           dsp.smoothedMidi = null;
           dsp.rawMidiWindow = [];
         }
-        if (dsp.lastValid && now - dsp.lastValid.time > 3000) {
+        if (dsp.lastValid && !dsp.lastValid.persistent && now - dsp.lastValid.time > 3000) {
           dsp.lastValid = null;
           setRecentCandidate(null);
         }
@@ -266,17 +398,55 @@ export function App() {
       }
     });
 
+    engine.setOnDrumEvents(
+      () => {
+        setDrumCapturing(true);
+      },
+      (ev: DrumCaptureEvent) => {
+        setDrumCapturing(false);
+        lastDrumCaptureRef.current = ev;
+        if (ev.clipped) {
+          dspRef.current.clipHoldUntil = performance.now() + 1500;
+        }
+        const cfg = cfgRef.current;
+        applyDrumResult(
+          ev,
+          cfg.drumMinHz,
+          cfg.drumMaxHz,
+          cfg.lowFreqPriority,
+          cfg.a4,
+          cfg.lockedRef,
+          cfg.ignoreOctave
+        );
+      }
+    );
+
     return () => {
       engine.stop();
       if (fileUrlRef.current) URL.revokeObjectURL(fileUrlRef.current);
     };
-  }, []);
+  }, [applyDrumResult]);
+
+  // Re-analyze last drum hit immediately when band / lowFreqPriority / A4 / Reference changes
+  useEffect(() => {
+    if (mode !== 'drum' || !lastDrumCaptureRef.current) return;
+    applyDrumResult(
+      lastDrumCaptureRef.current,
+      drumMinHz,
+      drumMaxHz,
+      lowFreqPriority,
+      a4,
+      lockedRef,
+      ignoreOctave
+    );
+  }, [mode, drumMinHz, drumMaxHz, lowFreqPriority, a4, lockedRef, ignoreOctave, applyDrumResult]);
 
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine) return;
     if (mode === 'guitar') {
       engine.updateConfig({
+        mode: 'pitch',
         minFreq: 50,
         maxFreq: 1400,
         yinThreshold: 0.14,
@@ -285,22 +455,35 @@ export function App() {
       });
     } else if (mode === 'bass') {
       engine.updateConfig({
+        mode: 'pitch',
         minFreq: 27,
         maxFreq: 700,
         yinThreshold: 0.16,
         gateDb,
         rectifyBoost,
       });
-    } else {
+    } else if (mode === 'vocal') {
       engine.updateConfig({
+        mode: 'pitch',
         minFreq: 65,
         maxFreq: 1400,
         yinThreshold: 0.17,
         gateDb,
         rectifyBoost: false,
       });
+    } else {
+      engine.updateConfig({
+        mode: 'drum',
+        minFreq: drumMinHz,
+        maxFreq: drumMaxHz,
+        gateDb,
+        rectifyBoost: false,
+        drumTriggerDb,
+        attackSkipMs,
+        captureMs: 250,
+      });
     }
-  }, [mode, gateDb, rectifyBoost]);
+  }, [mode, gateDb, rectifyBoost, drumMinHz, drumMaxHz, drumTriggerDb, attackSkipMs]);
 
   useEffect(() => {
     engineRef.current?.setMonitorEnabled(monitorEnabled);
@@ -308,7 +491,8 @@ export function App() {
 
   const lockReferenceNow = useCallback(() => {
     const lv = dspRef.current.lastValid;
-    if (!lv || performance.now() - lv.time > 3000) return;
+    if (!lv) return;
+    if (!lv.persistent && performance.now() - lv.time > 3000) return;
     setLockedRef({ freq: lv.freq, noteLabel: lv.noteLabel });
     dspRef.current.history = [];
     setHistory([]);
@@ -387,13 +571,34 @@ export function App() {
   const stopEngine = () => {
     engineRef.current?.stop();
     setRunning(false);
+    setDrumCapturing(false);
     setReadout(INITIAL_READOUT);
     setStatus({ kind: 'stopped' });
   };
 
   const handleModeChange = (nextMode: InstrumentMode) => {
     setMode(nextMode);
-    setSmoothMs(nextMode === 'vocal' ? 180 : nextMode === 'bass' ? 90 : 70);
+    if (nextMode === 'vocal') setSmoothMs(180);
+    else if (nextMode === 'bass') setSmoothMs(90);
+    else if (nextMode === 'guitar') setSmoothMs(70);
+
+    if (nextMode === 'drum') {
+      setReadout(INITIAL_READOUT);
+      if (running && activeBackend !== 'worklet') {
+        stopEngine();
+        startEngine(sourceType, 'worklet');
+      }
+    }
+  };
+
+  const handleDrumPresetSelect = (presetId: DrumPresetId) => {
+    const p = DRUM_PRESETS.find((item) => item.id === presetId);
+    if (!p) return;
+    setDrumPreset(p.id);
+    setDrumMinHz(p.minFreq);
+    setDrumMaxHz(p.maxFreq);
+    setAttackSkipMs(p.attackSkipMs);
+    setLowFreqPriority(p.lowFreqPriority);
   };
 
   const handleSourceChange = async (nextSource: InputSourceType) => {
@@ -408,7 +613,7 @@ export function App() {
   const handleBackendChange = async (nextBackend: EngineBackend) => {
     if (nextBackend === backend) return;
     setBackend(nextBackend);
-    if (running) {
+    if (running && mode !== 'drum') {
       stopEngine();
       await startEngine(sourceType, nextBackend);
     }
@@ -454,7 +659,9 @@ export function App() {
             ? t.errNoMic
             : status.message === 'ERR_NO_AUDIO_ELEM'
               ? t.errNoAudioElem
-              : status.message;
+              : status.message === 'ERR_DRUM_NEEDS_WORKLET'
+                ? t.errDrumNeedsWorklet
+                : status.message;
         return `${t.statusErrorPrefix}: ${msg}`;
       }
     }
@@ -475,19 +682,31 @@ export function App() {
           ? 'text-sky-400'
           : 'text-amber-400';
 
+  const scoreColorClass =
+    !drumAnalysis
+      ? 'text-slate-500'
+      : drumAnalysis.score >= 80
+        ? 'text-emerald-400'
+        : drumAnalysis.score >= 55
+          ? 'text-amber-400'
+          : 'text-rose-400';
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 px-4 py-5">
       <div className="max-w-4xl mx-auto space-y-4">
         {/* Header */}
         <header className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3">
-          {/* Top Row: Title + [? ヘルプ] [↻ 手動リロード] [🌐 日本語 / EN] */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <div className="flex items-center gap-2">
                 <Activity className="w-5 h-5 text-indigo-400" />
                 <h1 className="text-lg font-bold tracking-tight">Tuner NG</h1>
                 <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 text-indigo-300 border border-slate-700 font-medium">
-                  {activeBackend === 'worklet' ? 'AudioWorklet' : 'AnalyserNode'}
+                  {mode === 'drum'
+                    ? 'Drum FFT'
+                    : activeBackend === 'worklet'
+                      ? 'AudioWorklet'
+                      : 'AnalyserNode'}
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">{t.appSubtitle}</p>
@@ -505,11 +724,12 @@ export function App() {
 
               <button
                 type="button"
-                onClick={() => window.location.reload()}
+                onClick={handleManualReload}
+                disabled={reloading}
                 title={t.reloadTitle}
                 className="p-1.5 text-slate-400 hover:text-indigo-300 bg-slate-950 border border-slate-800 rounded-lg hover:bg-slate-800 transition active:scale-95 cursor-pointer"
               >
-                <RotateCw className="w-3.5 h-3.5" />
+                <RotateCw className={`w-3.5 h-3.5 ${reloading ? 'animate-spin text-indigo-400' : ''}`} />
               </button>
 
               <div className="flex items-center bg-slate-950 border border-slate-800 rounded-lg p-0.5 text-[11px]">
@@ -540,14 +760,13 @@ export function App() {
             </div>
           </div>
 
-          {/* Controls Row: Mode + Input Source + Start/Stop */}
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
             <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex bg-slate-950 border border-slate-800 rounded-lg p-0.5">
+              <div className="inline-flex flex-wrap bg-slate-950 border border-slate-800 rounded-lg p-0.5">
                 <button
                   type="button"
                   onClick={() => handleModeChange('guitar')}
-                  className={`px-3 py-1.5 text-xs rounded-md transition cursor-pointer ${
+                  className={`px-2.5 py-1.5 text-xs rounded-md transition cursor-pointer ${
                     mode === 'guitar'
                       ? 'bg-indigo-600 text-white font-semibold shadow'
                       : 'text-slate-400 hover:text-slate-200'
@@ -558,7 +777,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => handleModeChange('bass')}
-                  className={`px-3 py-1.5 text-xs rounded-md transition cursor-pointer ${
+                  className={`px-2.5 py-1.5 text-xs rounded-md transition cursor-pointer ${
                     mode === 'bass'
                       ? 'bg-indigo-600 text-white font-semibold shadow'
                       : 'text-slate-400 hover:text-slate-200'
@@ -569,13 +788,24 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => handleModeChange('vocal')}
-                  className={`px-3 py-1.5 text-xs rounded-md transition cursor-pointer ${
+                  className={`px-2.5 py-1.5 text-xs rounded-md transition cursor-pointer ${
                     mode === 'vocal'
                       ? 'bg-indigo-600 text-white font-semibold shadow'
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
                   {t.modeVocal}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleModeChange('drum')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-md transition cursor-pointer ${
+                    mode === 'drum'
+                      ? 'bg-indigo-600 text-white font-semibold shadow'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Disc className="w-3.5 h-3.5" /> {t.modeDrum}
                 </button>
               </div>
 
@@ -629,7 +859,6 @@ export function App() {
 
         {/* Main Tuner Card */}
         <section className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
-          {/* Reference Hold / Difference Mode Bar */}
           <div
             className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl border text-xs ${
               lockedRef
@@ -698,11 +927,11 @@ export function App() {
             </div>
           </div>
 
-          {/* Readout */}
-          <div className="flex flex-wrap items-baseline justify-center gap-6">
+          <div className="flex flex-wrap items-center justify-center gap-6">
             <div className={`text-6xl font-black tracking-tight tabular-nums min-w-[130px] text-center ${noteColorClass}`}>
               {readout.noteLabel}
             </div>
+
             <div className="min-w-[240px] space-y-0.5">
               <div className="flex items-baseline gap-2">
                 <div className={`text-2xl font-bold tabular-nums ${noteColorClass}`}>
@@ -729,19 +958,86 @@ export function App() {
                 )}
               </div>
 
-              <div className="text-xs text-slate-500 tabular-nums">
-                {t.rawPitchLabel}{' '}
-                {readout.rawCents === null
-                  ? '-- ct'
-                  : `${readout.rawCents >= 0 ? '+' : ''}${readout.rawCents.toFixed(1)} ct`}
-                {' / '}
-                {t.confidenceLabel}{' '}
-                {readout.smoothCents !== null ? `${Math.round(readout.confidence * 100)}%` : '--'}
-              </div>
+              {mode !== 'drum' ? (
+                <div className="text-xs text-slate-500 tabular-nums">
+                  {t.rawPitchLabel}{' '}
+                  {readout.rawCents === null
+                    ? '-- ct'
+                    : `${readout.rawCents >= 0 ? '+' : ''}${readout.rawCents.toFixed(1)} ct`}
+                  {' / '}
+                  {t.confidenceLabel}{' '}
+                  {readout.smoothCents !== null ? `${Math.round(readout.confidence * 100)}%` : '--'}
+                </div>
+              ) : (
+                <div className="text-xs text-slate-400 tabular-nums">
+                  {t.drumPeaksLabel}{' '}
+                  {drumAnalysis
+                    ? drumAnalysis.peaks
+                        .map((p, i) => `${i === 0 ? '' : ' / '}${p.freq.toFixed(1)}Hz`)
+                        .join('')
+                    : '--'}
+                </div>
+              )}
             </div>
+
+            {/* Drum 100-Point Cleanliness & Fundamental Ratio Card */}
+            {mode === 'drum' && (
+              <div className="bg-slate-950/90 border border-slate-800 rounded-xl px-4 py-2.5 text-center min-w-[210px]">
+                <div className="text-[11px] text-slate-400">{t.drumScoreTitle}</div>
+                <div className={`text-3xl font-black tabular-nums ${scoreColorClass}`}>
+                  {drumAnalysis ? `${drumAnalysis.score}` : '--'}
+                  <span className="text-xs font-normal text-slate-500 ml-0.5">/ 100</span>
+                </div>
+                {drumAnalysis && (
+                  <>
+                    <div className="text-[11px] text-slate-400 tabular-nums mt-0.5">
+                      {t.drumScorePurity}: {drumAnalysis.purityScore}% / {t.drumScoreSmoothness}:{' '}
+                      {drumAnalysis.smoothnessScore}% / {t.drumFundRatio}: {drumAnalysis.fundamentalRatio}%
+                    </div>
+                    {drumAnalysis.chokedHint && (
+                      <div className="mt-1 inline-block text-[10px] px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-semibold">
+                        {t.drumChokedHint}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
           </div>
 
           <CentsMeter smoothCents={readout.smoothCents} rawCents={readout.rawCents} />
+
+          {/* Drum Mode Simplified Presets & Lowest Peak Toggle */}
+          {mode === 'drum' && (
+            <div className="space-y-2 pt-1">
+              <div className="flex flex-wrap justify-center items-center gap-2">
+                {DRUM_PRESETS.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => handleDrumPresetSelect(p.id)}
+                    className={`px-3 py-1.5 text-xs rounded-md border transition cursor-pointer ${
+                      drumPreset === p.id
+                        ? 'border-indigo-500 bg-indigo-600 text-white font-semibold shadow'
+                        : 'border-slate-700 bg-slate-950 text-slate-300 hover:border-slate-500'
+                    }`}
+                  >
+                    {p.id === 'wide' ? t.drumPresetWide : t.drumPresetSnare}
+                  </button>
+                ))}
+                <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-md bg-slate-950 border border-slate-800 text-xs text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={lowFreqPriority}
+                    onChange={(e) => setLowFreqPriority(e.target.checked)}
+                    className="accent-indigo-500"
+                  />
+                  <span>{t.drumLowPriority}</span>
+                </label>
+              </div>
+              <p className="text-[11px] text-center text-slate-500">{t.drumHitHint}</p>
+            </div>
+          )}
 
           {/* Guitar / 5-String Bass Reference Bar */}
           {!lockedRef && (mode === 'guitar' || mode === 'bass') && (
@@ -772,7 +1068,6 @@ export function App() {
             </div>
           )}
 
-          {/* 5-String Bass Half-Wave Rectification Harmonics Boost */}
           {mode === 'bass' && (
             <div className="flex justify-center">
               <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 cursor-pointer">
@@ -787,7 +1082,6 @@ export function App() {
             </div>
           )}
 
-          {/* Audio File Panel */}
           {sourceType === 'file' && (
             <div className="pt-3 border-t border-dashed border-slate-800 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -866,44 +1160,113 @@ export function App() {
               </div>
             </div>
 
-            <div className="border-t border-slate-800 pt-3 space-y-2">
-              <div className="flex justify-between text-sm">
-                <span className="text-slate-400">{t.smoothLabel}</span>
-                <span className="font-bold tabular-nums">
-                  {smoothMs === 0 ? t.smoothOff : `${smoothMs} ms`}
-                </span>
+            {mode !== 'drum' ? (
+              <div className="border-t border-slate-800 pt-3 space-y-2">
+                <div className="flex justify-between text-sm">
+                  <span className="text-slate-400">{t.smoothLabel}</span>
+                  <span className="font-bold tabular-nums">
+                    {smoothMs === 0 ? t.smoothOff : `${smoothMs} ms`}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={400}
+                  step={10}
+                  value={smoothMs}
+                  onChange={(e) => setSmoothMs(Number(e.target.value))}
+                  className="w-full accent-indigo-500"
+                />
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { label: t.smoothPresetOff, ms: 0 },
+                    { label: t.smoothPresetWeak, ms: 70 },
+                    { label: t.smoothPresetMed, ms: 180 },
+                    { label: t.smoothPresetStrong, ms: 320 },
+                  ].map((p) => (
+                    <button
+                      key={p.ms}
+                      type="button"
+                      onClick={() => setSmoothMs(p.ms)}
+                      className={`px-2.5 py-1 text-xs rounded-md border transition cursor-pointer ${
+                        smoothMs === p.ms
+                          ? 'border-indigo-500 text-white bg-indigo-600 shadow'
+                          : 'border-slate-700 bg-slate-800 text-slate-300 hover:border-slate-500'
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
               </div>
-              <input
-                type="range"
-                min={0}
-                max={400}
-                step={10}
-                value={smoothMs}
-                onChange={(e) => setSmoothMs(Number(e.target.value))}
-                className="w-full accent-indigo-500"
-              />
-              <div className="flex flex-wrap gap-1.5">
-                {[
-                  { label: t.smoothPresetOff, ms: 0 },
-                  { label: t.smoothPresetWeak, ms: 70 },
-                  { label: t.smoothPresetMed, ms: 180 },
-                  { label: t.smoothPresetStrong, ms: 320 },
-                ].map((p) => (
-                  <button
-                    key={p.ms}
-                    type="button"
-                    onClick={() => setSmoothMs(p.ms)}
-                    className={`px-2.5 py-1 text-xs rounded-md border transition cursor-pointer ${
-                      smoothMs === p.ms
-                        ? 'border-indigo-500 text-white bg-indigo-600 shadow'
-                        : 'border-slate-700 bg-slate-800 text-slate-300 hover:border-slate-500'
-                    }`}
-                  >
-                    {p.label}
-                  </button>
-                ))}
+            ) : (
+              <div className="border-t border-slate-800 pt-3 space-y-3">
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <div className="flex justify-between text-xs mb-1">
+                      <span className="text-slate-400">{t.drumBandMinLabel}</span>
+                      <span className="font-bold tabular-nums">{drumMinHz} Hz</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={20}
+                      max={300}
+                      step={5}
+                      value={drumMinHz}
+                      onChange={(e) => setDrumMinHz(Math.min(drumMaxHz - 20, Number(e.target.value)))}
+                      className="w-full accent-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex justify-between text-xs mb-1">
+                      <span className="text-slate-400">{t.drumBandMaxLabel}</span>
+                      <span className="font-bold tabular-nums">{drumMaxHz} Hz</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={120}
+                      max={1500}
+                      step={10}
+                      value={drumMaxHz}
+                      onChange={(e) => setDrumMaxHz(Math.max(drumMinHz + 20, Number(e.target.value)))}
+                      className="w-full accent-indigo-500"
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <div className="flex justify-between text-xs mb-1">
+                      <span className="text-slate-400">{t.drumTriggerLabel}</span>
+                      <span className="font-bold tabular-nums">{drumTriggerDb} dB</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-45}
+                      max={-10}
+                      step={1}
+                      value={drumTriggerDb}
+                      onChange={(e) => setDrumTriggerDb(Number(e.target.value))}
+                      className="w-full accent-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex justify-between text-xs mb-1">
+                      <span className="text-slate-400">{t.drumAttackSkipLabel}</span>
+                      <span className="font-bold tabular-nums">{attackSkipMs} ms</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={5}
+                      max={40}
+                      step={1}
+                      value={attackSkipMs}
+                      onChange={(e) => setAttackSkipMs(Number(e.target.value))}
+                      className="w-full accent-indigo-500"
+                    />
+                  </div>
+                </div>
               </div>
-            </div>
+            )}
           </section>
 
           <section className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-4">
@@ -978,7 +1341,7 @@ export function App() {
                     type="button"
                     onClick={() => handleBackendChange('worklet')}
                     className={`px-2 py-0.5 rounded transition cursor-pointer ${
-                      backend === 'worklet'
+                      backend === 'worklet' || mode === 'drum'
                         ? 'bg-indigo-600 text-white font-semibold shadow'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
@@ -987,11 +1350,14 @@ export function App() {
                   </button>
                   <button
                     type="button"
+                    disabled={mode === 'drum'}
                     onClick={() => handleBackendChange('analyser')}
-                    className={`px-2 py-0.5 rounded transition cursor-pointer ${
-                      backend === 'analyser'
-                        ? 'bg-indigo-600 text-white font-semibold shadow'
-                        : 'text-slate-400 hover:text-slate-200'
+                    className={`px-2 py-0.5 rounded transition ${
+                      mode === 'drum'
+                        ? 'text-slate-600 cursor-not-allowed'
+                        : backend === 'analyser'
+                          ? 'bg-indigo-600 text-white font-semibold shadow cursor-pointer'
+                          : 'text-slate-400 hover:text-slate-200 cursor-pointer'
                     }`}
                   >
                     AnalyserNode
@@ -1005,28 +1371,46 @@ export function App() {
           </section>
         </div>
 
-        {/* Pitch History Timeline */}
-        <section className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-            <span className="inline-flex items-center gap-1.5">
-              <RotateCcw className="w-3.5 h-3.5 text-slate-500" />
-              {lockedRef
-                ? `${t.historyTitleDiffPrefix} ${lockedRef.noteLabel} ${lockedRef.freq.toFixed(1)} Hz）`
-                : t.historyTitleNormal}
-            </span>
-            <div className="flex items-center gap-4">
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-full bg-sky-400/70 inline-block" />
-                {t.legendRaw}
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 inline-block" />
-                {t.legendSmooth}
-              </span>
+        {mode === 'drum' ? (
+          <section className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+              <span>{t.drumSpectrumTitle}</span>
+              {drumAnalysis && (
+                <span className="tabular-nums text-slate-500">
+                  Window: {Math.round(drumAnalysis.activeMs)} ms / Δf: {drumAnalysis.binHz.toFixed(2)} Hz
+                </span>
+              )}
             </div>
-          </div>
-          <PitchHistory history={history} nowMs={readout.nowMs} />
-        </section>
+            <DrumSpectrum
+              analysis={drumAnalysis}
+              minFreq={drumMinHz}
+              maxFreq={drumMaxHz}
+              capturing={drumCapturing}
+            />
+          </section>
+        ) : (
+          <section className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+              <span className="inline-flex items-center gap-1.5">
+                <RotateCcw className="w-3.5 h-3.5 text-slate-500" />
+                {lockedRef
+                  ? `${t.historyTitleDiffPrefix} ${lockedRef.noteLabel} ${lockedRef.freq.toFixed(1)} Hz）`
+                  : t.historyTitleNormal}
+              </span>
+              <div className="flex items-center gap-4">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full bg-sky-400/70 inline-block" />
+                  {t.legendRaw}
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 inline-block" />
+                  {t.legendSmooth}
+                </span>
+              </div>
+            </div>
+            <PitchHistory history={history} nowMs={readout.nowMs} />
+          </section>
+        )}
 
         <footer className="text-center text-xs text-slate-500 pt-1">
           Tuner NG • Build: {__BUILD_DATE__}

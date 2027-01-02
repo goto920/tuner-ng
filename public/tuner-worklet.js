@@ -16,20 +16,43 @@ class TunerWorkletProcessor extends AudioWorkletProcessor {
     this.hopPeak = 0;
     this.hopSamples = 0;
 
+    // Mode: 'pitch' | 'drum'
+    this.mode = 'pitch';
     this.minFreq = 50;
     this.maxFreq = 1400;
     this.yinThreshold = 0.14;
     this.gateDb = -50;
     this.rectifyBoost = false;
 
+    // Drum capture state
+    this.drumTriggerDb = -28;
+    this.attackSkipMs = 18;
+    this.captureMs = 250;
+    this.drumState = 'IDLE'; // 'IDLE' | 'SKIP' | 'CAPTURE' | 'COOLDOWN'
+    this.skipRemain = 0;
+    this.captureLen = 0;
+    this.captureIdx = 0;
+    this.captureBuf = null;
+    this.cooldownRemain = 0;
+    this.drumHitPeak = 0;
+
     this.port.onmessage = (e) => {
       const msg = e.data;
       if (!msg || msg.type !== 'config') return;
+      if (msg.mode === 'pitch' || msg.mode === 'drum') {
+        if (this.mode !== msg.mode) {
+          this.mode = msg.mode;
+          this.drumState = 'IDLE';
+        }
+      }
       if (typeof msg.minFreq === 'number') this.minFreq = msg.minFreq;
       if (typeof msg.maxFreq === 'number') this.maxFreq = msg.maxFreq;
       if (typeof msg.yinThreshold === 'number') this.yinThreshold = msg.yinThreshold;
       if (typeof msg.gateDb === 'number') this.gateDb = msg.gateDb;
       if (typeof msg.rectifyBoost === 'boolean') this.rectifyBoost = msg.rectifyBoost;
+      if (typeof msg.drumTriggerDb === 'number') this.drumTriggerDb = msg.drumTriggerDb;
+      if (typeof msg.attackSkipMs === 'number') this.attackSkipMs = msg.attackSkipMs;
+      if (typeof msg.captureMs === 'number') this.captureMs = msg.captureMs;
     };
   }
 
@@ -99,14 +122,13 @@ class TunerWorkletProcessor extends AudioWorkletProcessor {
   }
 
   detectYIN(buffer) {
-    // Low-bass mode (<50Hz): 2x downsample (48kHz -> 24kHz) so 27Hz (B0=30.9Hz) runs at half CPU
     if (this.minFreq < 50) {
       const dsLen = buffer.length >> 1;
       const ds = this.dsBuf;
       const boost = this.rectifyBoost;
       for (let i = 0; i < dsLen; i++) {
         let v = 0.5 * (buffer[2 * i] + buffer[2 * i + 1]);
-        if (boost) v = v > 0 ? v : 0; // Half-wave rectification (adds 2f0 without 3f0 fifth)
+        if (boost) v = v > 0 ? v : 0;
         ds[i] = v;
       }
       return this.runYIN(ds, sampleRate * 0.5, 1024);
@@ -122,6 +144,7 @@ class TunerWorkletProcessor extends AudioWorkletProcessor {
     const ch0 = input[0];
     const ch1 = input.length > 1 ? input[1] : null;
     const len = ch0.length;
+    const triggerAmp = Math.pow(10, this.drumTriggerDb / 20);
 
     for (let i = 0; i < len; i++) {
       const s0 = ch0[i];
@@ -137,11 +160,62 @@ class TunerWorkletProcessor extends AudioWorkletProcessor {
       this.hopSumSq += s * s;
       this.hopSamples++;
 
-      this.ring[this.writeIdx] = s;
-      this.writeIdx++;
-      if (this.writeIdx >= this.fftSize) {
-        this.writeIdx = 0;
-        this.filled = true;
+      if (this.mode === 'drum') {
+        const absS = s < 0 ? -s : s;
+
+        if (this.drumState === 'IDLE') {
+          if (absS >= triggerAmp) {
+            this.drumHitPeak = absS;
+            this.skipRemain = Math.max(0, Math.round((sampleRate * this.attackSkipMs) / 1000));
+            this.captureLen = Math.min(
+              16384,
+              Math.max(2048, Math.round((sampleRate * this.captureMs) / 1000))
+            );
+            this.captureBuf = new Float32Array(this.captureLen);
+            this.captureIdx = 0;
+            this.drumState = this.skipRemain > 0 ? 'SKIP' : 'CAPTURE';
+            this.port.postMessage({ type: 'drum-trigger' });
+          }
+        } else if (this.drumState === 'SKIP') {
+          if (absS > this.drumHitPeak) this.drumHitPeak = absS;
+          this.skipRemain--;
+          if (this.skipRemain <= 0) {
+            this.drumState = 'CAPTURE';
+          }
+        } else if (this.drumState === 'CAPTURE') {
+          if (absS > this.drumHitPeak) this.drumHitPeak = absS;
+          this.captureBuf[this.captureIdx++] = s;
+          if (this.captureIdx >= this.captureLen) {
+            const buf = this.captureBuf;
+            this.captureBuf = null;
+            const hitPeakDb = 20 * Math.log10(Math.max(this.drumHitPeak, 1e-6));
+            const clipped = this.drumHitPeak >= 0.985;
+            this.port.postMessage(
+              {
+                type: 'drum-capture',
+                samples: buf,
+                sampleRate,
+                hitPeakDb,
+                clipped,
+              },
+              [buf.buffer]
+            );
+            this.cooldownRemain = Math.round(sampleRate * 0.16);
+            this.drumState = 'COOLDOWN';
+          }
+        } else if (this.drumState === 'COOLDOWN') {
+          this.cooldownRemain--;
+          if (this.cooldownRemain <= 0) {
+            this.drumState = 'IDLE';
+          }
+        }
+      } else {
+        this.ring[this.writeIdx] = s;
+        this.writeIdx++;
+        if (this.writeIdx >= this.fftSize) {
+          this.writeIdx = 0;
+          this.filled = true;
+        }
       }
 
       this.hopCount++;
@@ -156,7 +230,7 @@ class TunerWorkletProcessor extends AudioWorkletProcessor {
         let freq = null;
         let confidence = 0;
 
-        if (this.filled && rmsDb >= this.gateDb) {
+        if (this.mode === 'pitch' && this.filled && rmsDb >= this.gateDb) {
           const tailLen = this.fftSize - this.writeIdx;
           this.workBuf.set(this.ring.subarray(this.writeIdx), 0);
           this.workBuf.set(this.ring.subarray(0, this.writeIdx), tailLen);

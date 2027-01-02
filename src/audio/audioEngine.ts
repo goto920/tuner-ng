@@ -13,12 +13,23 @@ export interface TunerFrame {
   sampleRate: number;
 }
 
+export interface DrumCaptureEvent {
+  samples: Float32Array;
+  sampleRate: number;
+  hitPeakDb: number;
+  clipped: boolean;
+}
+
 export interface TunerEngineConfig {
+  mode: 'pitch' | 'drum';
   minFreq: number;
   maxFreq: number;
   yinThreshold: number;
   gateDb: number;
   rectifyBoost: boolean;
+  drumTriggerDb: number;
+  attackSkipMs: number;
+  captureMs: number;
 }
 
 const FFT_SIZE = 4096;
@@ -43,17 +54,31 @@ export class TunerAudioEngine {
   private running = false;
   private activeBackend: EngineBackend = 'worklet';
   private config: TunerEngineConfig = {
-    minFreq: 40,
+    mode: 'pitch',
+    minFreq: 50,
     maxFreq: 1400,
     yinThreshold: 0.14,
     gateDb: -50,
     rectifyBoost: false,
+    drumTriggerDb: -28,
+    attackSkipMs: 18,
+    captureMs: 250,
   };
 
   private onFrameCallback: ((frame: TunerFrame) => void) | null = null;
+  private onDrumTriggerCallback: (() => void) | null = null;
+  private onDrumCaptureCallback: ((ev: DrumCaptureEvent) => void) | null = null;
 
   setOnFrame(cb: (frame: TunerFrame) => void) {
     this.onFrameCallback = cb;
+  }
+
+  setOnDrumEvents(
+    onTrigger: () => void,
+    onCapture: (ev: DrumCaptureEvent) => void
+  ) {
+    this.onDrumTriggerCallback = onTrigger;
+    this.onDrumCaptureCallback = onCapture;
   }
 
   updateConfig(partial: Partial<TunerEngineConfig>) {
@@ -100,7 +125,6 @@ export class TunerAudioEngine {
       this.monitorGain.gain.value = 1;
       this.monitorGain.connect(this.audioCtx.destination);
 
-      // Safari / Chromium workaround: keep AudioWorkletNode alive in audio graph
       this.silentSink = this.audioCtx.createGain();
       this.silentSink.gain.value = 0;
       this.silentSink.connect(this.audioCtx.destination);
@@ -110,7 +134,11 @@ export class TunerAudioEngine {
       await this.audioCtx.resume();
     }
 
-    if (preferredBackend === 'worklet') {
+    // Drum mode always requires AudioWorklet for sample-accurate transient capture
+    const targetBackend: EngineBackend =
+      this.config.mode === 'drum' ? 'worklet' : preferredBackend;
+
+    if (targetBackend === 'worklet') {
       try {
         if (!this.workletLoaded) {
           await this.audioCtx.audioWorklet.addModule('./tuner-worklet.js');
@@ -126,14 +154,22 @@ export class TunerAudioEngine {
           this.workletNode.port.onmessage = (e) => {
             if (!this.running || this.activeBackend !== 'worklet') return;
             const msg = e.data;
-            if (msg?.type === 'frame' && this.onFrameCallback) {
+            if (!msg) return;
+            if (msg.type === 'frame' && this.onFrameCallback) {
               this.onFrameCallback(msg as TunerFrame);
+            } else if (msg.type === 'drum-trigger' && this.onDrumTriggerCallback) {
+              this.onDrumTriggerCallback();
+            } else if (msg.type === 'drum-capture' && this.onDrumCaptureCallback) {
+              this.onDrumCaptureCallback(msg as DrumCaptureEvent);
             }
           };
         }
         this.workletNode.port.postMessage({ type: 'config', ...this.config });
         this.activeBackend = 'worklet';
       } catch (err) {
+        if (this.config.mode === 'drum') {
+          throw new Error('ERR_DRUM_NEEDS_WORKLET');
+        }
         console.warn('AudioWorklet fallback to AnalyserNode:', err);
         this.activeBackend = 'analyser';
       }
